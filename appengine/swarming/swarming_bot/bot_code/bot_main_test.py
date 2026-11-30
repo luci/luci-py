@@ -68,6 +68,36 @@ class FakeThreadingEvent(object):
     del self.slept[:]
 
 
+class UnexpectedByDefault:
+  """Mocks the function to make the test fail when it is called.
+
+  This is a precaution against tests accidentally rebooting the host by calling
+  unmocked _host_reboot or anything like that.
+  """
+
+  def __init__(self, test, module, func, collector=None):
+    self.test = test
+    self.func = func
+    self.collector = collector
+    self.unmocked = getattr(module, func)
+    self.calls = None
+    self.mock = None
+    test.mock(module, func, self._mocked)
+
+  def expect(self, mock=None):
+    self.mock = mock
+    self.calls = []
+    return self.calls
+
+  def _mocked(self, *args, **kwargs):
+    if self.calls is None:
+      self.test.fail("Unexpected %s call" % self.func)
+    else:
+      self.calls.append(self.collector(*args, **kwargs))
+      if self.mock:
+        return self.mock(*args, **kwargs)
+
+
 class TestBotBase(net_utils.TestCase):
   maxDiff = None
 
@@ -112,6 +142,38 @@ class TestBotBase(net_utils.TestCase):
         "server_version": "must-be-ignored",
       },
     )
+
+    self.mocked_download_bot = UnexpectedByDefault(
+      test=self,
+      module=bot_main,
+      func="_download_bot",
+      collector=lambda _botobj, version: version,
+    )
+    self.mocked_bot_restart = UnexpectedByDefault(
+      test=self,
+      module=bot_main,
+      func="_bot_restart",
+      collector=lambda _botobj, filepath=None: filepath,
+    )
+    self.mocked_host_reboot = UnexpectedByDefault(
+      test=self,
+      module=bot_main,
+      func="_host_reboot",
+      collector=lambda _botobj, message=None: message,
+    )
+    self.mocked_run_manifest = UnexpectedByDefault(
+      test=self,
+      module=bot_main,
+      func="_run_manifest",
+      collector=lambda _botobj, manifest, _rbe_session: manifest,
+    )
+    self.mocked_clean_cache = UnexpectedByDefault(
+      test=self,
+      module=bot_main,
+      func="_clean_cache",
+      collector=lambda _botobj: None,
+    )
+
     self.orig_update_lkgbc = bot_main._update_lkgbc
     self.mock(bot_main, "_update_lkgbc", lambda _bot: False)
     self.mock(bot_main, "_TRAP_ALL_EXCEPTIONS", False)
@@ -289,7 +351,6 @@ class TestBotMain(TestBotBase):
     self.mock(time, "time", lambda: 100.0)
     self.mock(remote_client, "make_appengine_id", lambda *a: 42)
     self.mock(random, "uniform", lambda a, _b: a)
-    self.mock(bot_main, "_bot_restart", self.fail)
     self.mock(
       bot_main,
       "THIS_FILE",
@@ -559,45 +620,14 @@ class TestBotMain(TestBotBase):
     self.assertEqual(a, bot_main._dict_deep_merge(None, a))
 
   def test_setup_bot(self):
-    setup_bots = []
-
-    def setup_bot(_bot):
-      setup_bots.append(1)
-      return False
-
     from config import bot_config
 
-    self.mock(bot_config, "setup_bot", setup_bot)
-    self.mock(bot, "_make_stack", lambda: "fake stack")
-    restarts = []
-    post_event = []
-    self.mock(
-      os_utilities, "host_reboot", lambda *a, **kw: restarts.append((a, kw))
-    )
-    self.mock(
-      bot.Bot, "post_event", lambda *a, **kw: post_event.append((a, kw))
-    )
-    self.expected_requests([])
+    self.mock(bot_config, "setup_bot", lambda _bot: False)
+    restarts = self.mocked_host_reboot.expect()
     bot_main.setup_bot(None, False)
-    expected = [
-      (
-        ("Starting new swarming bot: %s" % bot_main.THIS_FILE,),
-        {"timeout": 900},
-      ),
-    ]
-    self.assertEqual(expected, restarts)
-    # It is called twice, one as part of setup_bot(False), another as part of
-    # on_shutdown_hook().
-    self.assertEqual([1, 1], setup_bots)
-    expected = [
-      "Starting new swarming bot: %s" % bot_main.THIS_FILE,
-      (
-        "Host is stuck rebooting for: Starting new swarming bot: %s\n"
-        "Calling stack:\nfake stack"
-      )
-      % bot_main.THIS_FILE,
-    ]
-    self.assertEqual(expected, [i[0][2] for i in post_event])
+    self.assertEqual(
+      ["Starting new swarming bot: %s" % bot_main.THIS_FILE], restarts
+    )
 
   def test_post_error_task(self):
     self.mock(time, "time", lambda: 126.0)
@@ -660,7 +690,6 @@ class TestBotMain(TestBotBase):
 
       self.mock(self.bot.remote, "do_handshake", do_handshake)
       bot_main._do_handshake(self.bot, self.quit_bit)
-      self.assertEqual("", self.bot.pending_bot_restart)
       expected = {
         "alternative": "injected",
         "bot_config": bot_config.__file__,
@@ -695,6 +724,8 @@ class TestBotMain(TestBotBase):
     self.assertTrue(second.is_set())
 
   def test_run_bot(self):
+    self.mocked_clean_cache.expect()
+
     # Test the run_bot() loop. Does not use self.bot.
     fake_event = FakeThreadingEvent()
     fake_clock = clock.Clock(fake_event)
@@ -702,29 +733,6 @@ class TestBotMain(TestBotBase):
     self.mock(threading, "Event", lambda: fake_event)
     self.mock(clock, "Clock", lambda _: fake_clock)
     self.mock(time, "time", lambda: fake_event.now)
-
-    class Popen(object):
-      def __init__(self2, cmd, detached, cwd, stdout, stderr, stdin, **kwargs):
-        self2.returncode = None
-        expected = [sys.executable, bot_main.THIS_FILE, "run_isolated"]
-        self.assertEqual(expected, cmd[: len(expected)])
-        self.assertEqual(True, detached)
-        self.assertEqual(subprocess42.PIPE, stdout)
-        self.assertEqual(subprocess42.STDOUT, stderr)
-        self.assertEqual(subprocess42.PIPE, stdin)
-        if sys.platform == "win32":
-          creationflags = kwargs["creationflags"]
-          self.assertEqual(subprocess42.CREATE_NEW_CONSOLE, creationflags)
-        else:
-          close_fds = kwargs["close_fds"]
-          self.assertTrue(close_fds)
-
-      def communicate(self2, i):
-        self.assertEqual(None, i)
-        self2.returncode = 0
-        return "", None
-
-    self.mock(subprocess42, "Popen", Popen)
 
     orig = bot_main.get_bot
     botobj = [None]
@@ -892,14 +900,10 @@ class TestBotMain(TestBotBase):
     # Enable it back, we want to test it now.
     self.mock(bot_main, "_TRAP_ALL_EXCEPTIONS", True)
 
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", self.fail)
-    self.mock(self.bot, "host_reboot", self.fail)
-
     def mocked_restart(*_args, **_kwargs):
       raise Exception("Totally random exception")
 
-    self.mock(bot_main, "_bot_restart", mocked_restart)
+    self.mocked_bot_restart.expect(mocked_restart)
 
     errs = []
     self.mock(self.bot, "post_error", errs.append)
@@ -920,8 +924,9 @@ class TestBotMain(TestBotBase):
     self.assertEqual(1, len(errs))
     self.assertTrue(
       errs[0].startswith(
-        "Exception in cmd_bot_restart: Totally random exception\n"
-      )
+        "Exception in maybe_terminate: Totally random exception\n"
+      ),
+      errs[0],
     )
     del errs[:]
 
@@ -956,9 +961,6 @@ class TestBotMain(TestBotBase):
     self.assertEqual(1, len(errs))
 
   def test_poll_server_sleep(self):
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", self.fail)
-
     from config import bot_config
 
     called = []
@@ -980,9 +982,6 @@ class TestBotMain(TestBotBase):
     self.assertEqual([1], called)
 
   def test_poll_server_sleep_with_auth(self):
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", self.fail)
-
     self.make_bot(lambda: ({"A": "a"}, time.time() + 3600))
 
     # Expect the additional header.
@@ -999,12 +998,8 @@ class TestBotMain(TestBotBase):
     self.assertEqual([123], self.quit_bit.slept)
 
   def test_poll_server_run(self):
-    manifest = []
-    clean = []
-
-    self.mock(bot_main, "_run_manifest", lambda *args: manifest.append(args))
-    self.mock(bot_main, "_clean_cache", lambda *args: clean.append(args))
-    self.mock(bot_main, "_update_bot", self.fail)
+    manifest = self.mocked_run_manifest.expect()
+    clean = self.mocked_clean_cache.expect()
 
     self.expected_requests(
       [
@@ -1018,42 +1013,8 @@ class TestBotMain(TestBotBase):
     )
     self.poll_once()
 
-    expected = [(self.bot, {"foo": "bar"}, None)]
-    self.assertEqual(expected, manifest)
-    expected = [(self.bot,)]
-    self.assertEqual(expected, clean)
-    self.assertEqual("", self.bot.pending_bot_restart)
-    self.assertFalse(self.quit_bit.is_set())
-
-  def test_one_shot_stops_after_real_task(self):
-    outcome = [None]
-
-    def run_manifest(_bot, _manifest, _rbe_session):
-      self.assertFalse(self.quit_bit.is_set())
-      return outcome[0]
-
-    self.mock(bot_main, "_run_manifest", run_manifest)
-    self.mock(bot_main, "_clean_cache", lambda _bot: None)
-
-    for rbe_session in (None, object()):
-      for task_outcome in (True, False, None):
-        with self.subTest(rbe=bool(rbe_session), task_outcome=task_outcome):
-          self.quit_bit.reset()
-          self.loop_state = bot_main._BotLoopState(
-            self.bot,
-            None,
-            None,
-            self.quit_bit,
-            self.clock,
-            one_shot=True,
-          )
-          outcome[0] = task_outcome
-          self.loop_state.cmd_run({"task_id": "task-id"}, rbe_session)
-          self.assertTrue(self.quit_bit.is_set())
-
-    self.quit_bit.reset()
-    self.loop_state.on_task_completed(True, is_real_task=False)
-    self.assertFalse(self.quit_bit.is_set())
+    self.assertEqual([{"foo": "bar"}], manifest)
+    self.assertEqual([None], clean)
 
   def test_poll_server_run_one_shot(self):
     self.loop_state = bot_main._BotLoopState(
@@ -1064,8 +1025,8 @@ class TestBotMain(TestBotBase):
       self.clock,
       one_shot=True,
     )
-    self.mock(bot_main, "_run_manifest", lambda *_args: True)
-    self.mock(bot_main, "_clean_cache", lambda _bot: None)
+    self.mocked_run_manifest.expect()
+    self.mocked_clean_cache.expect()
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1079,15 +1040,14 @@ class TestBotMain(TestBotBase):
 
     self.poll_once()
 
-    self.assertTrue(self.quit_bit.is_set())
+    self.assertTrue(self.bot.pending_bot_shutdown)
     self.assertEqual([], self.quit_bit.slept)
 
   def test_poll_server_update(self):
-    update = []
-
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", lambda *args: update.append(args))
-
+    self.mocked_download_bot.expect(
+      lambda _bot, version: "downloaded_%s.zip" % version,
+    )
+    restarts = self.mocked_bot_restart.expect()
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1099,9 +1059,7 @@ class TestBotMain(TestBotBase):
       ]
     )
     self.poll_once()
-
-    self.assertEqual([(self.bot, "123")], update)
-    self.assertEqual("", self.bot.pending_bot_restart)
+    self.assertEqual(['downloaded_123.zip'], restarts)
 
   def test_one_shot_does_not_count_rbe_noop_lease(self):
     self.loop_state = bot_main._BotLoopState(
@@ -1112,7 +1070,7 @@ class TestBotMain(TestBotBase):
       self.clock,
       one_shot=True,
     )
-    self.mock(bot_main, "_clean_cache", lambda _bot: None)
+    self.mocked_clean_cache.expect()
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1138,20 +1096,10 @@ class TestBotMain(TestBotBase):
 
     self.poll_once()
 
-    self.assertFalse(self.quit_bit.is_set())
+    self.assertFalse(self.bot.pending_bot_shutdown)
 
   def test_poll_server_restart(self):
-    restarts = []
-
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", self.fail)
-    self.mock(self.bot, "host_reboot", self.fail)
-    self.mock(
-      bot_main,
-      "_bot_restart",
-      lambda obj, x: restarts.append(x),
-    )
-
+    restarts = self.mocked_bot_restart.expect()
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1163,17 +1111,11 @@ class TestBotMain(TestBotBase):
       ]
     )
     self.poll_once()
-
-    self.assertEqual(["Please restart now"], restarts)
-    self.assertEqual("", self.bot.pending_bot_restart)
+    self.assertEqual("Please restart now", self.bot.pending_bot_restart)
+    self.assertTrue(restarts)
 
   def test_poll_server_reboot(self):
-    reboots = []
-
-    self.mock(bot_main, "_run_manifest", self.fail)
-    self.mock(bot_main, "_update_bot", self.fail)
-    self.mock(self.bot, "host_reboot", lambda *args: reboots.append(args))
-
+    reboots = self.mocked_host_reboot.expect()
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1185,9 +1127,8 @@ class TestBotMain(TestBotBase):
       ]
     )
     self.poll_once()
-
-    self.assertEqual([("Please die now",)], reboots)
-    self.assertEqual("", self.bot.pending_bot_restart)
+    self.assertEqual("Please die now", self.bot.pending_host_reboot)
+    self.assertTrue(reboots)
 
   def test_rbe_mode_idle(self):
     self.mock_rbe_worker_properties()
@@ -1290,8 +1231,7 @@ class TestBotMain(TestBotBase):
     )
     self.poll_once()
 
-    # Polls RBE and gets an RBE termination request. Posts the termination
-    # notification to Swarming.
+    # Polls RBE and gets an RBE termination request.
     self.expected_requests(
       [
         self.expected_poll_request(
@@ -1309,18 +1249,19 @@ class TestBotMain(TestBotBase):
         self.expected_rbe_update_request(
           status_out="BOT_TERMINATING", blocking=True
         ),
-        self.expect_bot_event_request("bot_shutdown", "Terminated by RBE"),
       ]
     )
     self.poll_once()
 
     # Wanting to terminate now.
+    self.assertEqual("Terminated by RBE", self.bot.pending_bot_shutdown)
     self.assertTrue(self.loop_state._rbe_termination_pending)
 
-    # When the bot shuts down it acknowledges the session is terminating. It
-    # doesn't post another bot_shutdown event.
+    # When the bot shuts down it acknowledges the session is terminating and
+    # posts the bot_shutdown event.
     self.expected_requests(
       [
+        self.expect_bot_event_request("bot_shutdown", "Terminated by RBE"),
         self.expected_rbe_update_request("BOT_TERMINATING", blocking=True),
       ]
     )
@@ -1470,8 +1411,8 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
   def test_rbe_mode_swarming_task(self):
-    self.mock(bot_main, "_run_manifest", lambda *_args: True)
-    self.mock(bot_main, "_clean_cache", lambda *_args: None)
+    self.mocked_run_manifest.expect()
+    self.mocked_clean_cache.expect()
 
     # Switches into the RBE mode, creates and polls the session. Gets nothing.
     self.expected_requests(
@@ -1856,7 +1797,7 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
     # Stopped now.
-    self.assertTrue(self.quit_bit.is_set())
+    self.assertTrue(self.bot.pending_bot_shutdown)
 
     # On shutdown reports the reservation as completed.
     self.expected_requests(
@@ -1875,14 +1816,11 @@ class TestBotMain(TestBotBase):
     self.loop_state.rbe_disable(remote_client.RBESessionStatus.BOT_TERMINATING)
 
   def test_rbe_mode_claim_run(self):
-    ran = []
-
-    def run_manifest(_bot, manifest, rbe_session):
+    def run_manifest(_botobj, _manifest, rbe_session):
       rbe_session.finish_active_lease({})
-      ran.append(manifest)
       return True
 
-    self.mock(bot_main, "_run_manifest", run_manifest)
+    ran = self.mocked_run_manifest.expect(run_manifest)
 
     finished = []
     self.mock(self.loop_state, "on_task_completed", finished.append)
@@ -1920,10 +1858,10 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
   def test_rbe_mode_claim_and_crash(self):
-    def run_manifest(_bot, _manifest, _rbe_session):
+    def run_manifest(_botobj, _manifest, _rbe_session):
       raise Exception("BOOM")
 
-    self.mock(bot_main, "_run_manifest", run_manifest)
+    self.mocked_run_manifest.expect(run_manifest)
 
     self.mock(
       self.loop_state,
@@ -2051,7 +1989,7 @@ class TestBotMain(TestBotBase):
     self.assertEqual(self.loop_state._consecutive_idle_cycles, 1)
 
   def test_hybrid_mode_swarming_scheduler_task(self):
-    self.mock(bot_main, "_run_manifest", lambda *args: True)
+    self.mocked_run_manifest.expect()
 
     finished = []
     self.mock(self.loop_state, "on_task_completed", finished.append)
@@ -2216,8 +2154,10 @@ class TestBotMain(TestBotBase):
     self.assertEqual(self.loop_state._consecutive_idle_cycles, 0)
 
   def test_hybrid_mode_update(self):
-    update = []
-    self.mock(bot_main, "_update_bot", lambda *args: update.append(args))
+    self.mocked_download_bot.expect(
+      lambda _bot, version: "downloaded_%s.zip" % version,
+    )
+    restarts = self.mocked_bot_restart.expect()
 
     # Starting in hybrid mode, polling RBE next.
     self.prep_hybrid_mode(
@@ -2244,8 +2184,8 @@ class TestBotMain(TestBotBase):
     )
     self.poll_once()
 
-    # Updated.
-    self.assertEqual(len(update), 1)
+    # Updated and restarted.
+    self.assertEqual(restarts, ["downloaded_123.zip"])
 
   def _mock_popen(
     self,
@@ -2362,7 +2302,7 @@ class TestBotMain(TestBotBase):
       "task_id": "24",
     }
     self.assertEqual(self.root_dir, self.bot.base_dir)
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
 
   def test_run_manifest_with_auth_headers(self):
     self.make_bot(auth_headers_cb=lambda: ({"A": "a"}, time.time() + 3600))
@@ -2405,7 +2345,7 @@ class TestBotMain(TestBotBase):
       "task_id": "24",
     }
     self.assertEqual(self.root_dir, self.bot.base_dir)
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
 
   def test_run_manifest_with_rbe(self):
     self.mock(bot_main, "_post_error_task", self.print_err_and_fail)
@@ -2441,7 +2381,7 @@ class TestBotMain(TestBotBase):
       "task_id": "24",
     }
     self.assertEqual(self.root_dir, self.bot.base_dir)
-    bot_main._run_manifest(self.bot, manifest, rbe_session)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, rbe_session)
 
     self.assertTrue(rbe_results)
 
@@ -2467,7 +2407,7 @@ class TestBotMain(TestBotBase):
       "io_timeout": 60,
       "task_id": "24",
     }
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
 
   def test_run_manifest_internal_failure(self):
     posted = []
@@ -2492,7 +2432,7 @@ class TestBotMain(TestBotBase):
       "io_timeout": 60,
       "task_id": "24",
     }
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
     expected = [(self.bot, "Execution failed: internal error (1).", "24")]
     self.assertEqual(expected, posted)
 
@@ -2523,7 +2463,7 @@ class TestBotMain(TestBotBase):
       "io_timeout": 60,
       "task_id": "24",
     }
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
 
   def test_run_manifest_exception(self):
     posted = []
@@ -2556,19 +2496,11 @@ class TestBotMain(TestBotBase):
       "io_timeout": None,
       "task_id": "24",
     }
-    bot_main._run_manifest(self.bot, manifest, None)
+    self.mocked_run_manifest.unmocked(self.bot, manifest, None)
     expected = [(self.bot, "Internal exception occurred: Dang", "24")]
     self.assertEqual(expected, posted)
 
-  def test_update_bot(self):
-    restarts = []
-
-    def bot_restart(_botobj, message, filepath):
-      self.assertEqual("Updating to 123", message)
-      self.assertEqual(new_zip, filepath)
-      restarts.append(1)
-
-    self.mock(bot_main, "_bot_restart", bot_restart)
+  def test_download_bot(self):
     # Mock the file to download in the temporary directory.
     self.mock(
       bot_main, "THIS_FILE", os.path.join(self.root_dir, "swarming_bot.1.zip")
@@ -2596,8 +2528,9 @@ class TestBotMain(TestBotBase):
       return True
 
     self.mock(net, "url_retrieve", url_retrieve)
-    bot_main._update_bot(self.bot, "123")
-    self.assertEqual([1], restarts)
+    self.assertEqual(
+      new_zip, self.mocked_download_bot.unmocked(self.bot, "123")
+    )
 
   def test_main(self):
 
@@ -2684,7 +2617,7 @@ class TestBotNotMocked(TestBotBase):
     self.mock(self.bot, "post_event", lambda *_args: None)
 
     with self.assertRaises(SystemExit) as e:
-      bot_main._bot_restart(self.bot, "Yo", bot_main.THIS_FILE)
+      self.mocked_bot_restart.unmocked(self.bot, bot_main.THIS_FILE)
     self.assertEqual(23, e.exception.code)
 
     expected = [bot_main.THIS_FILE, "start_slave", "--survive"]

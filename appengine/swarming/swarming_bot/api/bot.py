@@ -13,7 +13,6 @@ import os
 import struct
 import sys
 import threading
-import time
 import uuid
 
 from api import os_utilities
@@ -38,6 +37,9 @@ class Bot(object):
     self._bot_version = (attributes or {}).get("version") or "unknown"
     self._server_side_dimensions = {}
     self._bot_restart_msg = None
+    self._bot_shutdown_msg = None
+    self._host_reboot_msg = None
+    self._bot_critical_error = None
     self._bot_config = {}
     self._rbe_instance = None
     self._rbe_worker_properties = None
@@ -213,19 +215,51 @@ class Bot(object):
     except Exception:
       logging.exception("post_error(%s) failed.%s", message, stack)
 
+  def post_critical_error(self, message):
+    """Posts the given string as a failure and marks the bot as very broken.
+
+    This will unconditionally (regardless what hooks return) quarantine the bot
+    until it is restarted (most likely by an external action). Must be used only
+    for truly critical breakages that affect basic functionality of the bot
+    (like its ability to self-update or restart itself).
+    """
+    assert isinstance(message, str), message
+    assert bool(message), message
+    with self._lock:
+      if self._bot_critical_error:
+        return
+      self._bot_critical_error = message
+    self.post_error(message)
+
+  @property
+  def pending_critical_error(self):
+    """An error message passed to post_critical_error(...) if any."""
+    with self._lock:
+      return self._bot_critical_error or ""
+
   def host_reboot(self, message):
-    """Reboots the machine.
+    """Reboots the machine right now.
 
     If the reboot is successful, never returns: the process should just be
     killed by OS.
 
     If reboot fails, logs the error to the server and moves the bot to
     quarantined mode.
+
+    TODO(vadimsh): Get rid of this in favor of request_host_reboot. Once it is
+    done, lifecycle callbacks horrors can be removed as well since the only way
+    to terminate a bot will be to ask bot_main.py logic to do it, no need for
+    any callbacks.
     """
-    self.post_event("bot_rebooting", message)
+    # Just set the message. It is read by the on_bot_exit lifecycle callback.
+    self.request_host_reboot(message or "Rebooted by a hook")
+
+    # Note if changing this code, also change bot_main._host_reboot accordingly.
+    # TODO(vadimsh): Delete host_reboot and keep only bot_main._host_reboot.
 
     # Run the callbacks to prepare for the reboot. They will shutdown RBE
-    # session and prepare the bot to auto-start after the reboot.
+    # session, report the event to the server and prepare the bot to auto-start
+    # after the reboot.
     self.run_lifecycle_callbacks("reboot")
 
     # os_utilities.host_reboot should never return, unless the reboot is not
@@ -239,10 +273,9 @@ class Bot(object):
       # is likely in read-only mode and there isn't much that can be done. This
       # exception is deep inside pickle.py. So notify the server then hang in
       # there.
-      self.post_error("This host partition is bad; please fix the host")
-      while True:
-        time.sleep(1)
-    self.post_error("Host is stuck rebooting for: %s" % message)
+      self.post_critical_error("This host partition is bad; fix the host")
+    else:
+      self.post_critical_error("Host is stuck rebooting")
 
   def request_bot_restart(self, message):
     """Instructs the bot to restart its own process as soon as possible.
@@ -255,6 +288,10 @@ class Bot(object):
     next task.
 
     This doesn't reboot the host machine, just restarts the bot process.
+
+    If multiple pending restart/shutdown/reboot flags are set at the same time,
+    they are processed in the following precedence: bot_shutdown, bot_restart,
+    host_reboot.
     """
     assert isinstance(message, str), message
     assert bool(message), message
@@ -273,6 +310,64 @@ class Bot(object):
   # Compatibility with the older name of this method.
   # TODO(vadimsh): Removed once no longer referenced by bot hooks.
   bot_restart = request_bot_restart
+
+  def request_bot_shutdown(self, message):
+    """Instructs the bot to shut down its own process as soon as possible.
+
+    This is equivalent to sending the bot process SIGTERM. The message must not
+    be empty. It will be reported as part of "bot_shutdown" server event.
+
+    This just sets a flag that the shutdown is pending and returns immediately.
+    The bot will gracefully terminate with 0 exit code at some later time, but
+    before it picks up the next task.
+
+    This doesn't shut down the host machine, just the bot process.
+
+    If multiple pending restart/shutdown/reboot flags are set at the same time,
+    they are processed in the following precedence: bot_shutdown, bot_restart,
+    host_reboot.
+    """
+    assert isinstance(message, str), message
+    assert bool(message), message
+    with self._lock:
+      self._bot_shutdown_msg = self._bot_shutdown_msg or message
+
+  @property
+  def pending_bot_shutdown(self):
+    """Returns a non-empty reason string if the bot is about to shut down.
+
+    It is the same message as was passed to request_bot_shutdown(...).
+    """
+    with self._lock:
+      return self._bot_shutdown_msg or ""
+
+  def request_host_reboot(self, message):
+    """Instructs the bot to reboot the host machine as soon as possible.
+
+    The message must not be empty. It will be reported as part of
+    "bot_rebooting" server event.
+
+    This just sets a flag that the reboot is pending and returns immediately.
+    The bot will reboot the host at some later time, but before it picks up the
+    next task.
+
+    If multiple pending restart/shutdown/reboot flags are set at the same time,
+    they are processed in the following precedence: bot_shutdown, bot_restart,
+    host_reboot.
+    """
+    assert isinstance(message, str), message
+    assert bool(message), message
+    with self._lock:
+      self._host_reboot_msg = self._host_reboot_msg or message
+
+  @property
+  def pending_host_reboot(self):
+    """Returns a non-empty reason string if the bot is about to reboot the host.
+
+    It is the same message as was passed to request_host_reboot(...).
+    """
+    with self._lock:
+      return self._host_reboot_msg or ""
 
   @contextlib.contextmanager
   def mutate_internals(self):
@@ -339,11 +434,6 @@ class BotMutator(object):
     prev, self._bot._idle = self._bot._idle, idle
     self._refresh_attributes()
     return prev
-
-  def update_auto_cleanup(self, auto_cleanup):
-    """Asks Swarming to cleanup after this bot once it's gone."""
-    # TODO: Implement.
-    _ = auto_cleanup
 
   def update_rbe_state(self, instance, hybrid_mode, session):
     self._bot._rbe_instance = instance

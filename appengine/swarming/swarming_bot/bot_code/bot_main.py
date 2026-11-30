@@ -177,11 +177,15 @@ _EXTRA_BOT_CONFIG = None
 _QUARANTINED = None
 
 
-def _set_quarantined_until_restart(reason):
+def _set_quarantined_until_restart(reason, botobj=None):
   """Sets the Super Sticky Quarantine string."""
-  logging.error("_set_quarantined_until_restart(%s)", reason)
   global _QUARANTINED
-  _QUARANTINED = _QUARANTINED or reason
+  if _QUARANTINED:
+    return
+  logging.error("Critical bot error, quarantining until restart: %s", reason)
+  _QUARANTINED = reason
+  if botobj:
+    botobj.post_critical_error(reason)
 
 
 def _get_bot_config():
@@ -564,8 +568,6 @@ def setup_bot(botobj, skip_reboot):
     botobj.post_error("bot_config.py is bad: %s" % msg)
     return
 
-  # TODO(maruel): Convert the should_continue return value to the hook calling
-  # botobj.host_reboot() by itself.
   try:
     should_continue = bot_config.setup_bot(botobj)
   except Exception as e:
@@ -574,7 +576,7 @@ def setup_bot(botobj, skip_reboot):
     return
 
   if not should_continue and not skip_reboot:
-    botobj.host_reboot("Starting new swarming bot: %s" % THIS_FILE)
+    _host_reboot(botobj, "Starting new swarming bot: %s" % THIS_FILE)
 
 
 @tools.cached
@@ -673,7 +675,7 @@ def get_bot(config):
   # Forbid running from '~', since the bot will delete all of it, which will be
   # very bad if this is happening on some workstation.
   if not _is_base_dir_ok(botobj):
-    _set_quarantined_until_restart("Can't run from the home directory")
+    _set_quarantined_until_restart("Can't run from the home directory", botobj)
 
   return botobj
 
@@ -1091,9 +1093,9 @@ def _run_manifest(botobj, manifest, rbe_session):
         )
         # Failure to delete could be due to a proc with open file handles. Just
         # reboot the machine in that case.
-        must_reboot_reason = "Failure to remove %s" % work_dir
+        must_reboot_reason = "Failed to delete work directory %s" % work_dir
     if must_reboot_reason:
-      botobj.host_reboot(must_reboot_reason)
+      botobj.request_host_reboot(must_reboot_reason)
 
 
 ### Bot lifetime management
@@ -1284,11 +1286,17 @@ class _BotLoopState:
   ):
     # Instance of Bot.
     self._bot = botobj
-    # threading.Event signaled when the bot should gracefully exit.
+    # threading.Event signaled when the bot process receives SIGTERM.
     self._quit_bit = quit_bit
     # Tracks time and can sleep.
     self._clock = clock_impl or clock.Clock(quit_bit)
+    # True if the bot must terminate after completing a single task.
     self._one_shot = one_shot
+
+    # The downloaded version that will be started if an update is pending.
+    self._next_bot_version = None
+    # Path to an updated swarming_bot.zip to start when restarting.
+    self._next_bot_path = None
 
     # Snapshot of the dimensions dict used in the last poll cycle.
     self._prev_dimensions = {}
@@ -1296,8 +1304,6 @@ class _BotLoopState:
     self._loop_iteration_had_errors = False
     # Number of consecutive loop iterations with errors.
     self._loop_consecutive_errors = 0
-    # Number of times the bot failed to exit when asked. Never resets.
-    self._bad_bot_state_errors = 0
     # The last reported error message.
     self._error_last_msg = None
     # When it was reported the last time.
@@ -1357,7 +1363,7 @@ class _BotLoopState:
     Arguments:
       test_hook: a callback that returns True to keep spinning or False to exit.
     """
-    while not self._quit_bit.is_set():
+    while not self.maybe_terminate():
       if self._rbe_hybrid_mode:
         logging.debug("Hybrid mode: %s", self._next_scheduler)
 
@@ -1365,7 +1371,11 @@ class _BotLoopState:
       # get_dimensions (i.e. before _update_bot_attributes). It's part of the
       # bot hooks API contract.
       _call_hook_safe(False, self._bot, "on_before_poll")
+      if self.maybe_terminate():
+        break
       _update_bot_attributes(self._bot, self._consecutive_idle_cycles)
+      if self.maybe_terminate():
+        break
 
       # If dimensions has changed, notify Swarming to update the bot listing.
       # This matters in the RBE mode when Swarming is not otherwise contacted
@@ -1496,7 +1506,9 @@ class _BotLoopState:
 
       # The polling operation is done. Treat an RBE lease as a `run` command
       # from Swarming. Many existing `on_after_poll` hooks expect to see `run`
-      # command here before the task execution.
+      # command here before the task execution. We don't call maybe_terminate()
+      # here because terminating at this point will drop a task we just picked
+      # up. It must be executed.
       _call_hook_safe(
         False, self._bot, "on_after_poll", "run" if rbe_lease else cmd
       )
@@ -1511,15 +1523,9 @@ class _BotLoopState:
       elif self._rbe_termination_pending:
         self.rbe_handle_termination()
 
-      # If the bot is already exiting, skip calling on_bot_idle hook.
-      if self._quit_bit.is_set():
+      # Terminate if either the command itself or `on_after_task` hook asked us.
+      if self.maybe_terminate():
         break
-
-      # Restart the bot if any of the hooks (usually on_after_task) asked us
-      # by setting the restart message.
-      msg = self._bot.pending_bot_restart
-      if msg:
-        self.cmd_bot_restart(msg)
 
       # If we ran a command, need to poll from the scheduler ASAP without
       # sleeping. In pure RBE mode this is already taken care of via
@@ -1578,15 +1584,18 @@ class _BotLoopState:
       # should **not** be called.
       if currently_idle:
         _call_hook_safe(True, self._bot, "on_bot_idle", self.idle_duration)
+        if self.maybe_terminate():
+          break
 
       # If there are "global" unexpected errors, throttle the loop. This is
-      # a precaution against accidentally DDoS the server if there are bugs in
-      # the bot code or configuration.
+      # a precaution against accidentally DDoSing the server if there are bugs
+      # in the bot code or configuration.
       self.maybe_throttle_on_errors()
       # Wait until there's something we need to do.
       self._clock.wait_next_timer()
       # In unit tests allow the hook to examine the loop state and abort it.
       if test_hook and not test_hook():
+        self.maybe_terminate()
         break
 
   ##############################################################################
@@ -1597,10 +1606,10 @@ class _BotLoopState:
     """True if the bot didn't execute any tasks the last poll cycle."""
     return (
       self._consecutive_idle_cycles
+      or self._loop_iteration_had_errors
       or self._loop_consecutive_errors
       or self._swarming_consecutive_errors
       or self._rbe_consecutive_errors
-      or self._bad_bot_state_errors
     )
 
   @property
@@ -1621,8 +1630,7 @@ class _BotLoopState:
     # Managed to run a full bot loop cycle. The bot code is good enough.
     _update_lkgbc(self._bot)
     if self._one_shot and is_real_task:
-      logging.info("One-shot task completed, shutting down")
-      self._quit_bit.set()
+      self._bot.request_bot_shutdown("One-shot task completed")
 
   def on_idle_poll_cycle(self):
     """Called if a **successful** poll cycle didn't produce any tasks."""
@@ -1646,14 +1654,24 @@ class _BotLoopState:
 
     These calls happen through a convoluted chain of hooks and callbacks. See
     Bot.add_lifecycle_callback, Bot.run_lifecycle_callbacks, Bot.host_reboot
-    (can be called from bot hooks, calls the exit callback itself).
+    (can be called from bot hooks, calls the exit callback itself), various
+    Bot.request_XXX methods, _BotLoopState.maybe_terminate.
 
     Here `event` is either "exit" or "reboot".
     """
-    self._bot.post_event("bot_shutdown", "Signal was received")
     if event == "exit":
+      if self._next_bot_version:
+        msg = "Updating to %s" % self._next_bot_version
+      elif shutdown := self._bot.pending_bot_shutdown:
+        msg = shutdown
+      elif restart := self._bot.pending_bot_restart:
+        msg = "About to restart: %s" % restart
+      else:
+        msg = "Unspecified reason"
+      self._bot.post_event("bot_shutdown", msg)
       self.rbe_disable(remote_client.RBESessionStatus.BOT_TERMINATING)
-    else:
+    elif event == "reboot":
+      self._bot.post_event("bot_rebooting", self._bot.pending_host_reboot)
       self.rbe_disable(remote_client.RBESessionStatus.HOST_REBOOTING)
 
   def report_exception(self, msg):
@@ -1675,26 +1693,65 @@ class _BotLoopState:
     else:
       self._loop_consecutive_errors = 0
     self._loop_iteration_had_errors = False
-
-    worst_error_count = max(
-      [
-        # If not zero, something super sad happened. The bot is quarantined
-        # already, but if it doesn't help, reduce the poll frequency to avoid
-        # busy-looping and DDoS of the server. This state is reset only upon bot
-        # process restart.
-        self._bad_bot_state_errors,
-        # If not zero, there was some unexpected errors in the loop and they
-        # were reported. Slow down if they keep happening, the bot is not
-        # healthy. This is reset on a successful poll cycle.
-        self._loop_consecutive_errors,
-      ]
-    )
-
-    # If there are errors, throttle the looping frequency.
-    if worst_error_count:
-      delay = _backoff(worst_error_count, 2.0)
+    if self._loop_consecutive_errors:
+      delay = _backoff(self._loop_consecutive_errors, 2.0)
       logging.warning("Loop throttling: sleeping %.1f sec due to errors", delay)
       self._clock.sleep(delay)
+
+  @_trap_all_exceptions
+  def maybe_terminate(self):
+    """Examines pending shutdown/restart/reboot requests.
+
+    This is called multiple times per loop cycle after each hook that may
+    potentially want to (and allowed to) terminate the bot.
+
+    Returns True if the bot loop should exit and the bot should terminate with
+    0 exit code. Returns False to continue running the loop. May never return in
+    case a host reboot or bot restart is requested (it will be performed right
+    inside).
+
+    See `on_bot_exit` (registered as a lifecycle callback) for what happens
+    next (in either code path).
+    """
+    # Pick up any critical errors from the bot state. Note this will effectively
+    # mark every loop iteration as failed, gradually slowing down the polling
+    # frequency until hitting maximum of _backoff (we want that, the bot is
+    # irreversibly broken and polling fast is useless).
+    if err := self._bot.pending_critical_error:
+      _set_quarantined_until_restart(err, None)
+      self._loop_iteration_had_errors = True
+
+    # React to SIGTERM.
+    if self._quit_bit.is_set():
+      self._bot.request_bot_shutdown("Signal was received")
+
+    # The process termination signal takes precedence over other ones. For
+    # example, if a task requested host reboot, but we managed to SIGTERM the
+    # bot before it happened, it will be weird to still reboot the host.
+    # We return True to tell the main loop to exit and terminate the process
+    # with 0 exit code. See `on_bot_exit` for continuation of termination logic.
+    if self._bot.pending_bot_shutdown:
+      return True
+
+    # If we need to restart the process, do it right here. On success this never
+    # returns (it eventually does `execv`). It returns if the new bot code is
+    # broken.
+    if self._bot.pending_bot_restart or self._next_bot_version:
+      _bot_restart(self._bot, self._next_bot_path)
+      # The new bot code is broken. Forget about it until next `cmd_update`.
+      self._next_bot_version = None
+      self._next_bot_path = None
+      self._loop_iteration_had_errors = True
+
+    # If we need to reboot, do it right here. On success this never returns.
+    # On failure this marks the bot as super broken (via post_critical_error)
+    # and returns None.
+    if self._bot.pending_host_reboot:
+      _host_reboot(self._bot)
+      self._loop_iteration_had_errors = True
+
+    # No signal is set, keep running the loop.
+    return False
 
   ##############################################################################
   ## RBE.
@@ -2009,15 +2066,7 @@ class _BotLoopState:
   @_trap_all_exceptions
   def rbe_handle_termination(self):
     """Called when RBE asks the bot to gracefully terminate."""
-    with self._bot.mutate_internals() as mut:
-      # A terminating bot is not running any tasks => it is idle.
-      mut.update_idleness(True)
-      # If it is an RBE worker VM, ask Swarming to cleanup after it.
-      if self._bot.rbe_worker_properties:
-        mut.update_auto_cleanup(True)
-    # Set the quit bit only after the server acknowledged the termination.
-    self._bot.post_event("bot_shutdown", "Terminated by RBE")
-    self._quit_bit.set()
+    self._bot.request_bot_shutdown("Terminated by RBE")
 
   ##############################################################################
   ## Python Swarming.
@@ -2068,6 +2117,12 @@ class _BotLoopState:
 
     The `rbe` command is more complicated and is handled in the main loop body.
     """
+    # We reset these in case a previously requested (and failed) update is no
+    # longer necessary (e.g. a server-side rollback). If it is still necessary,
+    # `cmd_update` will repopulate them.
+    self._next_bot_version = None
+    self._next_bot_path = None
+
     if cmd == "sleep":
       self.cmd_sleep(param)
     elif cmd == "terminate":
@@ -2099,7 +2154,7 @@ class _BotLoopState:
   @_trap_all_exceptions
   def cmd_terminate(self, task_id):
     """Called when Swarming asks the bot to gracefully terminate."""
-    self._quit_bit.set()
+    self._bot.request_bot_shutdown("Terminated by the server command")
     try:
       # Duration must be set or server IEs. For that matter, we've never cared
       # if there's an error here before, so let's preserve that behavior
@@ -2119,24 +2174,21 @@ class _BotLoopState:
   @_trap_all_exceptions
   def cmd_update(self, version):
     """Called when Swarming asks the bot to self-update."""
-    _update_bot(self._bot, version)
-    self._should_have_exited_but_didnt("Failed to self-update the bot")
+    self._next_bot_version = version
+    self._next_bot_path = _download_bot(self._bot, version)
+    if not self._next_bot_path:
+      self._next_bot_version = None
+      self._loop_iteration_had_errors = True
 
   @_trap_all_exceptions
   def cmd_host_reboot(self, message):
     """Called when Swarming asks the bot to reboot the host machine."""
-    self._bot.host_reboot(message)
-    self._should_have_exited_but_didnt("Failed to reboot the host")
+    self._bot.request_host_reboot(message or "Rebooted by the server")
 
   @_trap_all_exceptions
   def cmd_bot_restart(self, message):
     """Called when Swarming asks the bot to restart its own process."""
-    _bot_restart(self._bot, message)
-    self._should_have_exited_but_didnt("Failed to restart the bot process")
-
-  def _should_have_exited_but_didnt(self, message):
-    _set_quarantined_until_restart(message)
-    self._bad_bot_state_errors += 1
+    self._bot.request_bot_restart(message or "Restarted by the server")
 
 
 def _do_handshake(botobj, quit_bit):
@@ -2190,15 +2242,16 @@ def _do_handshake(botobj, quit_bit):
   return None
 
 
-def _update_bot(botobj, version):
-  """Downloads the new version of the bot code and then runs it.
+def _download_bot(botobj, version):
+  """Downloads the new version of the bot code.
 
   Use alternating files; first load swarming_bot.1.zip, then swarming_bot.2.zip,
   never touching swarming_bot.zip which was the originally bootstrapped file.
 
   LKGBC is handled by _update_lkgbc().
 
-  Returns only in case of failure to get the new bot code.
+  On success returns the path to the downloaded swarming_bot.X.zip file.
+  On an error posts it to the server and returns None.
   """
   # Alternate between .1.zip and .2.zip.
   new_zip = "swarming_bot.1.zip"
@@ -2209,13 +2262,13 @@ def _update_bot(botobj, version):
   # Download as a new file.
   try:
     botobj.remote.get_bot_code(new_zip, version)
+    return new_zip
   except remote_client.BotCodeError as e:
     botobj.post_error(str(e))
-  else:
-    _bot_restart(botobj, "Updating to %s" % version, filepath=new_zip)
+    return None
 
 
-def _bot_restart(botobj, message, filepath=None):
+def _bot_restart(botobj, filepath=None):
   """Restarts the bot process, optionally in a new file.
 
   The function will return if the new bot code is not valid.
@@ -2236,12 +2289,10 @@ def _bot_restart(botobj, message, filepath=None):
     if sys.platform == "win32" and proc.returncode == -1073741502:
       # STATUS_DLL_INIT_FAILED generally means that something bad happened, and
       # a reboot magically clears things out. :(
-      botobj.host_reboot(
-        "Working around STATUS_DLL_INIT_FAILED when restarting the bot"
+      _host_reboot(
+        botobj, "Working around STATUS_DLL_INIT_FAILED when restarting the bot"
       )
     return
-
-  botobj.post_event("bot_shutdown", "About to restart: %s" % message)
 
   # Do the final cleanup, if any. Note we aren't rebooting the host here.
   botobj.run_lifecycle_callbacks("exit")
@@ -2269,6 +2320,38 @@ def _bot_restart(botobj, message, filepath=None):
   elif ret:
     botobj.post_error("Bot failed to respawn after update: %s" % ret)
   sys.exit(ret)
+
+
+def _host_reboot(botobj, message=None):
+  """Reboots the host machine.
+
+  The function will return only if the reboot failed. The bot is super
+  quarantined at this point already.
+  """
+  # Make sure the reboot reason is set. This preserves the existing message.
+  botobj.request_host_reboot(message or "Unspecified reason")
+
+  # Run the callbacks to prepare for the reboot. They will shutdown RBE
+  # session, report the event to the server and prepare the bot to auto-start
+  # after the reboot.
+  botobj.run_lifecycle_callbacks("reboot")
+
+  # os_utilities.host_reboot should never return, unless the reboot is not
+  # happening (e.g. sudo shutdown requires a password). If rebooting the host
+  # is taking longer than N minutes, it probably not going to finish at all.
+  # Report this to the server.
+  try:
+    os_utilities.host_reboot(botobj.pending_host_reboot, timeout=15 * 60)
+  except LookupError:
+    # This is a special case where OSX is deeply hosed. In that case the disk
+    # is likely in read-only mode and there isn't much that can be done. This
+    # exception is deep inside pickle.py. So notify the server then hang in
+    # there.
+    _set_quarantined_until_restart(
+      "This host partition is bad; fix the host", botobj
+    )
+  else:
+    _set_quarantined_until_restart("Host is stuck rebooting", botobj)
 
 
 def _update_lkgbc(botobj):
