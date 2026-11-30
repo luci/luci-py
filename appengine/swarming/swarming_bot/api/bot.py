@@ -224,7 +224,7 @@ class Bot(object):
     (like its ability to self-update or restart itself).
     """
     assert isinstance(message, str), message
-    assert bool(message), message
+    message = message or "Unspecified critical error"
     with self._lock:
       if self._bot_critical_error:
         return
@@ -280,8 +280,7 @@ class Bot(object):
   def request_bot_restart(self, message):
     """Instructs the bot to restart its own process as soon as possible.
 
-    The message must not be empty. It will be reported as part of "bot_shutdown"
-    server event.
+    The message will be reported as part of "bot_shutdown" server event.
 
     This just sets a flag that the restart is pending and returns immediately.
     The bot will restart itself at some later time, but before it picks up the
@@ -294,7 +293,7 @@ class Bot(object):
     host_reboot.
     """
     assert isinstance(message, str), message
-    assert bool(message), message
+    message = message or "Unspecified reason"
     with self._lock:
       self._bot_restart_msg = self._bot_restart_msg or message
 
@@ -314,8 +313,8 @@ class Bot(object):
   def request_bot_shutdown(self, message):
     """Instructs the bot to shut down its own process as soon as possible.
 
-    This is equivalent to sending the bot process SIGTERM. The message must not
-    be empty. It will be reported as part of "bot_shutdown" server event.
+    This is equivalent to sending the bot process SIGTERM. The message will be
+    reported as part of "bot_shutdown" server event.
 
     This just sets a flag that the shutdown is pending and returns immediately.
     The bot will gracefully terminate with 0 exit code at some later time, but
@@ -328,7 +327,7 @@ class Bot(object):
     host_reboot.
     """
     assert isinstance(message, str), message
-    assert bool(message), message
+    message = message or "Unspecified reason"
     with self._lock:
       self._bot_shutdown_msg = self._bot_shutdown_msg or message
 
@@ -344,8 +343,7 @@ class Bot(object):
   def request_host_reboot(self, message):
     """Instructs the bot to reboot the host machine as soon as possible.
 
-    The message must not be empty. It will be reported as part of
-    "bot_rebooting" server event.
+    The message will be reported as part of "bot_rebooting" server event.
 
     This just sets a flag that the reboot is pending and returns immediately.
     The bot will reboot the host at some later time, but before it picks up the
@@ -356,7 +354,7 @@ class Bot(object):
     host_reboot.
     """
     assert isinstance(message, str), message
-    assert bool(message), message
+    message = message or "Unspecified reason"
     with self._lock:
       self._host_reboot_msg = self._host_reboot_msg or message
 
