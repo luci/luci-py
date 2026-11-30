@@ -1517,7 +1517,7 @@ class _BotLoopState:
 
       # Restart the bot if any of the hooks (usually on_after_task) asked us
       # by setting the restart message.
-      msg = self._bot.bot_restart_msg()
+      msg = self._bot.pending_bot_restart
       if msg:
         self.cmd_bot_restart(msg)
 
@@ -2245,12 +2245,6 @@ def _bot_restart(botobj, message, filepath=None):
 
   # Do the final cleanup, if any. Note we aren't rebooting the host here.
   botobj.run_lifecycle_callbacks("exit")
-
-  # Sleep a bit to make sure new bot process connects to a GAE instance with
-  # the fresh bot group config cache (it gets refreshed each second). This makes
-  # sure the bot doesn't accidentally pick up the old config after restarting
-  # and connecting to an instance with a stale cache.
-  time.sleep(2)
 
   # Don't forget to release the singleton before restarting itself.
   SINGLETON.release()

@@ -244,28 +244,35 @@ class Bot(object):
         time.sleep(1)
     self.post_error("Host is stuck rebooting for: %s" % message)
 
-  # Compatibility code. TODO(maruel): Remove once all call sites are updated.
-  restart = host_reboot
-
-  def bot_restart(self, message):
+  def request_bot_restart(self, message):
     """Instructs the bot to restart its own process as soon as possible.
 
-    This can be done when the dimensions need to be updated in a way that cannot
-    be done within the process lifetime.
+    The message must not be empty. It will be reported as part of "bot_shutdown"
+    server event.
 
-    This is done asynchronously.
+    This just sets a flag that the restart is pending and returns immediately.
+    The bot will restart itself at some later time, but before it picks up the
+    next task.
+
+    This doesn't reboot the host machine, just restarts the bot process.
     """
     assert isinstance(message, str), message
+    assert bool(message), message
     with self._lock:
-      if self._bot_restart_msg:
-        self._bot_restart_msg += "\n" + message
-      else:
-        self._bot_restart_msg = message
+      self._bot_restart_msg = self._bot_restart_msg or message
 
-  def bot_restart_msg(self):
-    """Returns the current reason to restart the bot process, if any."""
+  @property
+  def pending_bot_restart(self):
+    """Returns a non-empty reason string if the bot is about to restart.
+
+    It is the same message as was passed to request_bot_restart(...).
+    """
     with self._lock:
-      return self._bot_restart_msg
+      return self._bot_restart_msg or ""
+
+  # Compatibility with the older name of this method.
+  # TODO(vadimsh): Removed once no longer referenced by bot hooks.
+  bot_restart = request_bot_restart
 
   @contextlib.contextmanager
   def mutate_internals(self):

@@ -660,7 +660,7 @@ class TestBotMain(TestBotBase):
 
       self.mock(self.bot.remote, "do_handshake", do_handshake)
       bot_main._do_handshake(self.bot, self.quit_bit)
-      self.assertEqual(None, self.bot.bot_restart_msg())
+      self.assertEqual("", self.bot.pending_bot_restart)
       expected = {
         "alternative": "injected",
         "bot_config": bot_config.__file__,
@@ -1022,7 +1022,7 @@ class TestBotMain(TestBotBase):
     self.assertEqual(expected, manifest)
     expected = [(self.bot,)]
     self.assertEqual(expected, clean)
-    self.assertEqual(None, self.bot.bot_restart_msg())
+    self.assertEqual("", self.bot.pending_bot_restart)
     self.assertFalse(self.quit_bit.is_set())
 
   def test_one_shot_stops_after_real_task(self):
@@ -1101,7 +1101,7 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
     self.assertEqual([(self.bot, "123")], update)
-    self.assertEqual(None, self.bot.bot_restart_msg())
+    self.assertEqual("", self.bot.pending_bot_restart)
 
   def test_one_shot_does_not_count_rbe_noop_lease(self):
     self.loop_state = bot_main._BotLoopState(
@@ -1165,7 +1165,7 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
     self.assertEqual(["Please restart now"], restarts)
-    self.assertEqual(None, self.bot.bot_restart_msg())
+    self.assertEqual("", self.bot.pending_bot_restart)
 
   def test_poll_server_reboot(self):
     reboots = []
@@ -1187,7 +1187,7 @@ class TestBotMain(TestBotBase):
     self.poll_once()
 
     self.assertEqual([("Please die now",)], reboots)
-    self.assertEqual(None, self.bot.bot_restart_msg())
+    self.assertEqual("", self.bot.pending_bot_restart)
 
   def test_rbe_mode_idle(self):
     self.mock_rbe_worker_properties()
