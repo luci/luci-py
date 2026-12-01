@@ -1662,10 +1662,10 @@ class _BotLoopState:
     if event == "exit":
       if self._next_bot_version:
         msg = "Updating to %s" % self._next_bot_version
-      elif shutdown := self._bot.pending_bot_shutdown:
-        msg = shutdown
-      elif restart := self._bot.pending_bot_restart:
-        msg = "About to restart: %s" % restart
+      elif self._bot.pending_bot_shutdown:
+        msg = self._bot.pending_bot_shutdown
+      elif self._bot.pending_bot_restart:
+        msg = "About to restart: %s" % self._bot.pending_bot_restart
       else:
         msg = "Unspecified reason"
       self._bot.post_event("bot_shutdown", msg)
@@ -1717,7 +1717,8 @@ class _BotLoopState:
     # mark every loop iteration as failed, gradually slowing down the polling
     # frequency until hitting maximum of _backoff (we want that, the bot is
     # irreversibly broken and polling fast is useless).
-    if err := self._bot.pending_critical_error:
+    err = self._bot.pending_critical_error
+    if err:
       _set_quarantined_until_restart(err, None)
       self._loop_iteration_had_errors = True
 
