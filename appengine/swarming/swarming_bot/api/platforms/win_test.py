@@ -420,6 +420,107 @@ class TestWinPlatformIndendent(auto_stub.TestCase):
     ):
       self.assertIsNone(win.get_active_displays())
 
+  def _make_fake_pywin32(self, current_mode, modes, change_rc=0):
+    class FakePywinError(Exception):
+      pass
+
+    pywintypes = mock.MagicMock()
+    pywintypes.error = FakePywinError
+
+    win32con = mock.MagicMock()
+    win32con.ENUM_CURRENT_SETTINGS = -1
+    win32con.CDS_UPDATEREGISTRY = 1
+    win32con.DISP_CHANGE_SUCCESSFUL = 0
+
+    def enum_display_settings(_device, mode_num):
+      if mode_num == win32con.ENUM_CURRENT_SETTINGS:
+        return current_mode
+      if mode_num < len(modes):
+        return modes[mode_num]
+      raise FakePywinError("no more modes")
+
+    win32api = mock.MagicMock()
+    win32api.EnumDisplaySettings.side_effect = enum_display_settings
+    win32api.ChangeDisplaySettings.return_value = change_rc
+    return {
+      "pywintypes": pywintypes,
+      "win32api": win32api,
+      "win32con": win32con,
+    }
+
+  def test_set_display_resolution_import_error(self):
+    with mock.patch.dict(sys.modules, {"win32api": None}):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+
+  def test_set_display_resolution_already_at_target(self):
+    current = mock.Mock(PelsWidth=1920, PelsHeight=1080, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [])
+    with mock.patch.dict(sys.modules, mods):
+      self.assertTrue(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_not_called()
+
+  def test_set_display_resolution_updates_mode(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mode_16bpp = mock.Mock(PelsWidth=1920, PelsHeight=1080, BitsPerPel=16)
+    mode_32bpp = mock.Mock(PelsWidth=1920, PelsHeight=1080, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [mode_16bpp, mode_32bpp])
+    with mock.patch.dict(sys.modules, mods):
+      self.assertTrue(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_called_once_with(
+      mode_32bpp, mods["win32con"].CDS_UPDATEREGISTRY
+    )
+
+  def test_set_display_resolution_current_returns_none(self):
+    mods = self._make_fake_pywin32(None, [])
+    with mock.patch.dict(sys.modules, mods):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_not_called()
+
+  def test_set_display_resolution_mode_not_found(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mode_720p = mock.Mock(PelsWidth=1280, PelsHeight=720, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [mode_720p])
+    with mock.patch.dict(sys.modules, mods):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_not_called()
+
+  def test_set_display_resolution_mode_returns_none(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [None])
+    with mock.patch.dict(sys.modules, mods):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_not_called()
+
+  def test_set_display_resolution_change_fails(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mode_32bpp = mock.Mock(PelsWidth=1920, PelsHeight=1080, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [mode_32bpp], change_rc=-1)
+    with mock.patch.dict(sys.modules, mods):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+    mods["win32api"].ChangeDisplaySettings.assert_called_once_with(
+      mode_32bpp, mods["win32con"].CDS_UPDATEREGISTRY
+    )
+
+  def test_set_display_resolution_exception_handled(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [])
+    mods["win32api"].EnumDisplaySettings.side_effect = RuntimeError("boom")
+    with mock.patch.dict(sys.modules, mods):
+      self.assertFalse(win.set_display_resolution(1920, 1080))
+
+  def test_set_display_resolution_bounded_enumeration(self):
+    current = mock.Mock(PelsWidth=800, PelsHeight=600, BitsPerPel=32)
+    mods = self._make_fake_pywin32(current, [])
+    mods["win32api"].EnumDisplaySettings.side_effect = lambda _dev, _idx: (
+      current
+    )
+    with mock.patch.dict(sys.modules, mods):
+      with mock.patch.object(win, "_MAX_DISPLAY_MODES", 5):
+        self.assertFalse(win.set_display_resolution(1920, 1080))
+    # 1 call for ENUM_CURRENT_SETTINGS + 5 bounded enumeration calls.
+    self.assertEqual(mods["win32api"].EnumDisplaySettings.call_count, 6)
+    mods["win32api"].ChangeDisplaySettings.assert_not_called()
+
 
 if __name__ == "__main__":
   if "-v" in sys.argv:

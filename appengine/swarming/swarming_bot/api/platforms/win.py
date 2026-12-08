@@ -782,6 +782,108 @@ def get_display_resolution():
   return None
 
 
+_MAX_DISPLAY_MODES = 1024
+
+
+def set_display_resolution(width, height, bits_per_pel=32):
+  """Sets the resolution of the primary display.
+
+  Enumerates supported display modes and applies the first mode matching
+  |width|, |height|, and |bits_per_pel| with CDS_UPDATEREGISTRY.
+
+  Args:
+    width: Desired horizontal resolution in pixels (int).
+    height: Desired vertical resolution in pixels (int).
+    bits_per_pel: Desired color depth in bits per pixel (int).
+
+  Returns:
+    True if the display is already at the requested mode or was successfully
+    updated; False otherwise.
+  """
+  try:
+    import pywintypes
+    import win32api
+    import win32con
+  except ImportError:
+    logging.warning("set_display_resolution: pywin32 is not available")
+    return False
+
+  try:
+    current = win32api.EnumDisplaySettings(None, win32con.ENUM_CURRENT_SETTINGS)
+    if current is None:
+      logging.warning(
+        "set_display_resolution: failed to query current display settings"
+      )
+      return False
+    if (
+      current.PelsWidth == width
+      and current.PelsHeight == height
+      and current.BitsPerPel == bits_per_pel
+    ):
+      return True
+
+    chosen = None
+    for mode_index in range(_MAX_DISPLAY_MODES):
+      try:
+        mode = win32api.EnumDisplaySettings(None, mode_index)
+      except pywintypes.error:
+        break
+      if mode is None:
+        break
+      if (
+        mode.PelsWidth == width
+        and mode.PelsHeight == height
+        and mode.BitsPerPel == bits_per_pel
+      ):
+        chosen = mode
+        break
+
+    if chosen is None:
+      logging.warning(
+        "set_display_resolution: mode %dx%d (%dbpp) not found; staying at "
+        "%dx%d (%dbpp)",
+        width,
+        height,
+        bits_per_pel,
+        current.PelsWidth,
+        current.PelsHeight,
+        current.BitsPerPel,
+      )
+      return False
+
+    rc = win32api.ChangeDisplaySettings(chosen, win32con.CDS_UPDATEREGISTRY)
+    if rc != win32con.DISP_CHANGE_SUCCESSFUL:
+      logging.warning(
+        "set_display_resolution: ChangeDisplaySettings(%dx%d, %dbpp) failed "
+        "with rc=%s",
+        width,
+        height,
+        bits_per_pel,
+        rc,
+      )
+      return False
+
+    logging.info(
+      "set_display_resolution: updated display from %dx%d (%dbpp) to "
+      "%dx%d (%dbpp)",
+      current.PelsWidth,
+      current.PelsHeight,
+      current.BitsPerPel,
+      width,
+      height,
+      bits_per_pel,
+    )
+    return True
+  except Exception:
+    logging.exception(
+      "set_display_resolution: failed to set display to %dx%d (%dbpp)",
+      width,
+      height,
+      bits_per_pel,
+    )
+    return False
+
+
 def get_active_displays():
   """Gets the list of currently active displays.
 
