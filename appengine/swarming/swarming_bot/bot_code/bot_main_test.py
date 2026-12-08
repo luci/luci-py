@@ -2683,6 +2683,90 @@ class TestValidateDimensions(unittest.TestCase):
       self.assertEqual(bot_main._validate_dimensions(dims), err)
 
 
+class TestRedactPollResponse(TestBotBase):
+  def test_redact_poll_param(self):
+    manifest = {
+      "task_id": "123",
+      "secret_bytes": "c2VjcmV0X2J5dGVz",
+      "resultdb": {
+        "hostname": "results.api.cr.dev",
+        "current_invocation": {
+          "name": "invocations/123",
+          "update_token": "rdb-secret-token",
+        },
+      },
+    }
+
+    # Tuple form returned by RemoteClientNative.poll() for cmd == "run".
+    redacted_tuple = bot_main._redact_poll_param("run", (manifest, None))
+    self.assertEqual(redacted_tuple[0]["secret_bytes"], "<REDACTED>")
+    self.assertEqual(
+      redacted_tuple[0]["resultdb"]["current_invocation"]["update_token"],
+      "<REDACTED>",
+    )
+    self.assertIsNone(redacted_tuple[1])
+
+    # Dict form containing a nested "manifest" key.
+    param_dict = {"manifest": manifest, "rbe": None}
+    redacted_dict = bot_main._redact_poll_param("run", param_dict)
+    self.assertEqual(redacted_dict["manifest"]["secret_bytes"], "<REDACTED>")
+    self.assertEqual(
+      redacted_dict["manifest"]["resultdb"]["current_invocation"][
+        "update_token"
+      ],
+      "<REDACTED>",
+    )
+
+    # Non-run commands pass through unchanged.
+    self.assertEqual(bot_main._redact_poll_param("sleep", 15), 15)
+
+    # Original manifest must not be mutated.
+    self.assertEqual(manifest["secret_bytes"], "c2VjcmV0X2J5dGVz")
+    self.assertEqual(
+      manifest["resultdb"]["current_invocation"]["update_token"],
+      "rdb-secret-token",
+    )
+
+  def test_swarming_poll_redacts_secrets_in_logs(self):
+    self.make_bot()
+    manifest = {
+      "task_id": "task-1",
+      "secret_bytes": "c2VjcmV0X2J5dGVz",
+      "resultdb": {
+        "hostname": "results.api.cr.dev",
+        "current_invocation": {
+          "name": "invocations/1",
+          "update_token": "rdb-secret-token",
+        },
+      },
+    }
+    self.expected_requests(
+      [
+        self.expected_poll_request(
+          {
+            "cmd": "run",
+            "manifest": manifest,
+          }
+        ),
+      ]
+    )
+    with self.assertLogs(level=logging.DEBUG) as cm:
+      cmd, param = self.loop_state.swarming_poll(force=False)
+
+    self.assertEqual(cmd, "run")
+    # Returned manifest must remain unredacted for execution.
+    self.assertEqual(param[0]["secret_bytes"], "c2VjcmV0X2J5dGVz")
+    self.assertEqual(
+      param[0]["resultdb"]["current_invocation"]["update_token"],
+      "rdb-secret-token",
+    )
+    logged = "\n".join(cm.output)
+    self.assertIn("Swarming poll response:", logged)
+    self.assertNotIn("c2VjcmV0X2J5dGVz", logged)
+    self.assertNotIn("rdb-secret-token", logged)
+    self.assertIn("<REDACTED>", logged)
+
+
 if __name__ == "__main__":
   fix_encoding.fix_encoding()
   logging.basicConfig(

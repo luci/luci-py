@@ -31,6 +31,7 @@ from google.protobuf.message import DecodeError
 
 from api import os_utilities  # noqa: F401
 from bot_code import bot_auth
+from bot_code import common
 from bot_code import remote_client
 from libs import luci_context
 from utils import file_path
@@ -199,13 +200,14 @@ class TaskDetails:
   )
 
   def __init__(self, data):
-    logging.info("TaskDetails(%s)", data)
+    logging.info("TaskDetails(%s)", common.redact_manifest(data))
     if not isinstance(data, dict):
       raise InternalError("Expected dict in task_runner_in.json, got %r" % data)
     for k in self._REQUIRED:
       if k not in data:
         raise InternalError(
-          "Task manifest missing required key %s:\n%r" % (k, data)
+          "Task manifest missing required key %s:\n%r"
+          % (k, common.redact_manifest(data))
         )
 
     self.bot_dimensions = data["bot_dimensions"]
@@ -258,14 +260,6 @@ def tmp_bb_agent_context_file(secret_bytes, task_id, workdir):
     )
     raise InternalError("secret_bytes is None")
 
-  tf = tempfile.NamedTemporaryFile(
-    mode="w+b",
-    prefix="bb_agent_ctx.",
-    suffix=".json",
-    delete=False,
-    dir=workdir,
-  )
-  logging.debug("Writing BuildbuckerAgentContext file %r", tf.name)
   try:
     secrets = launcher_pb2.BuildSecrets()
     secrets.ParseFromString(base64.b64decode(secret_bytes))
@@ -274,9 +268,17 @@ def tmp_bb_agent_context_file(secret_bytes, task_id, workdir):
   content = launcher_pb2.BuildbucketAgentContext(
     task_id=task_id, secrets=secrets
   )
-  tf.write(MessageToJson(content).encode("utf-8"))
-  tf.flush()
-  return tf
+  with tempfile.NamedTemporaryFile(
+    mode="w+b",
+    prefix="bb_agent_ctx.",
+    suffix=".json",
+    delete=False,
+    dir=workdir,
+  ) as tf:
+    logging.debug("Writing BuildbucketAgentContext file %r", tf.name)
+    tf.write(MessageToJson(content).encode("utf-8"))
+    tf.flush()
+    return tf.name
 
 
 def load_and_run(
@@ -297,7 +299,7 @@ def load_and_run(
   'failure' from a TaskRunResult standpoint.
   """
   auth_system = None
-  bb_ctx_tf = None
+  bb_ctx_path = None
   local_auth_context = None
   session = None
   remote = None
@@ -320,6 +322,12 @@ def load_and_run(
 
       # Raises InternalError on errors.
       task_details = TaskDetails.load(in_file)
+      try:
+        os.unlink(in_file)
+      except FileNotFoundError:
+        pass
+      except OSError as e:
+        logging.warning("Failed to remove %s: %s", in_file, e)
 
       # This will start a thread that occasionally reads bot authentication
       # headers from 'auth_params_file'. It will also optionally launch local
@@ -356,6 +364,9 @@ def load_and_run(
         bot_dimensions.extend("%s:%s" % (k, v) for v in vs)
       bot_dimensions.sort()
       result_summary_id = task_details.task_id[:-1] + "0"
+      use_bb_agent_ctx = (
+        "${BUILDBUCKET_AGENT_CONTEXT_FILE}" in task_details.command
+      )
       swarming = {
         "task": {
           "server": swarming_server,
@@ -364,7 +375,7 @@ def load_and_run(
           "bot_dimensions": bot_dimensions,
         },
       }
-      if task_details.secret_bytes is not None:
+      if task_details.secret_bytes is not None and not use_bb_agent_ctx:
         swarming["secret_bytes"] = task_details.secret_bytes
       context_edits["swarming"] = swarming
 
@@ -417,12 +428,12 @@ def load_and_run(
 
       # If the build is using a buildbucket agent, we must write the custom
       # context file for the agent to use.
-      if "${BUILDBUCKET_AGENT_CONTEXT_FILE}" in task_details.command:
-        bb_ctx_tf = tmp_bb_agent_context_file(
+      if use_bb_agent_ctx:
+        bb_ctx_path = tmp_bb_agent_context_file(
           task_details.secret_bytes, result_summary_id, work_dir
         )
         idx = task_details.command.index("${BUILDBUCKET_AGENT_CONTEXT_FILE}")
-        task_details.command[idx] = bb_ctx_tf.name
+        task_details.command[idx] = bb_ctx_path
 
       # Auth environment is up, start the command. task_result is dumped to
       # disk in 'finally' block.
@@ -453,15 +464,15 @@ def load_and_run(
         "version": OUT_VERSION,
       }
   finally:
-    # If the task is using a buildbucket agent, close the temp context file.
-    if bb_ctx_tf:
+    # If the task is using a buildbucket agent, remove the temp context file
+    # if bbagent has not already removed it.
+    if bb_ctx_path:
       try:
-        bb_ctx_tf.close()
-        os.unlink(bb_ctx_tf.name)
+        os.unlink(bb_ctx_path)
+      except FileNotFoundError:
+        pass
       except Exception as ex:
-        logging.exception(
-          "could not close buildbucket context file. %s" % str(ex)
-        )
+        logging.exception("could not remove buildbucket context file: %s", ex)
     # We've found tests to delete the working directory work_dir when quitting,
     # causing an exception here. Try to recreate the directory if necessary.
     if not os.path.isdir(work_dir):

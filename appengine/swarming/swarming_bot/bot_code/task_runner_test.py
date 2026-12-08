@@ -40,6 +40,7 @@ sys.path.insert(0, CLIENT_DIR)
 import google.protobuf.json_format as json_format  # noqa: E402
 
 from bot_code import bot_auth  # noqa: E402
+from bot_code import common  # noqa: E402
 from bot_code import remote_client  # noqa: E402
 from bot_code import task_runner  # noqa: E402
 from depot_tools import auto_stub  # noqa: E402
@@ -1746,6 +1747,7 @@ class TaskRunnerNoServer(auto_stub.TestCase):
       "secret": "abcdef",
     }
     realm_ctx = {"name": "test:realm"}
+    created_bb_ctx = []
 
     def _run_command(
       remote,
@@ -1784,6 +1786,8 @@ class TaskRunnerNoServer(auto_stub.TestCase):
         ctx = json.load(f)
         self.assertDictEqual(local_auth_ctx, ctx["local_auth"])
         self.assertDictEqual(realm_ctx, ctx["realm"])
+        self.assertNotIn("secret_bytes", ctx["swarming"])
+      created_bb_ctx.append(task_details.command[2])
       return {
         "exit_code": 0,
         "hard_timeout": False,
@@ -1835,6 +1839,8 @@ class TaskRunnerNoServer(auto_stub.TestCase):
       "version": task_runner.OUT_VERSION,
     }
     self.assertEqual(expected, actual)
+    self.assertEqual(1, len(created_bb_ctx))
+    self.assertFalse(os.path.exists(created_bb_ctx[0]))
 
   def test_load_and_run_raw_with_bb_agent_ctx_secret_bytes_is_none(self):
     local_auth_ctx = {
@@ -1954,6 +1960,154 @@ class TaskRunnerNoServer(auto_stub.TestCase):
       "version": task_runner.OUT_VERSION,
     }
     self.assertEqual(actual, expected)
+
+  def test_redact_manifest_and_task_details_logging(self):
+    manifest = get_manifest(
+      secret_bytes="c2VjcmV0X3Rva2Vu",
+      resultdb={
+        "hostname": "results.api.cr.dev",
+        "current_invocation": {
+          "name": "invocations/task-123",
+          "update_token": "rdb-secret-update-token",
+        },
+      },
+    )
+
+    redacted = common.redact_manifest(manifest)
+    self.assertEqual(redacted["secret_bytes"], "<REDACTED>")
+    self.assertEqual(
+      redacted["resultdb"]["current_invocation"]["update_token"], "<REDACTED>"
+    )
+    self.assertEqual(
+      redacted["resultdb"]["current_invocation"]["name"],
+      "invocations/task-123",
+    )
+    # Original manifest and nested dicts must not be mutated.
+    self.assertEqual(manifest["secret_bytes"], "c2VjcmV0X3Rva2Vu")
+    self.assertEqual(
+      manifest["resultdb"]["current_invocation"]["update_token"],
+      "rdb-secret-update-token",
+    )
+
+    with self.assertLogs(level=logging.INFO) as cm:
+      details = task_runner.TaskDetails(manifest)
+    logged = "\n".join(cm.output)
+    self.assertNotIn("c2VjcmV0X3Rva2Vu", logged)
+    self.assertNotIn("rdb-secret-update-token", logged)
+    self.assertIn("<REDACTED>", logged)
+    self.assertEqual(details.secret_bytes, "c2VjcmV0X3Rva2Vu")
+    self.assertEqual(
+      details.resultdb["current_invocation"]["update_token"],
+      "rdb-secret-update-token",
+    )
+
+    incomplete = dict(manifest)
+    incomplete.pop("task_id")
+    with self.assertLogs(level=logging.INFO):
+      with self.assertRaises(task_runner.InternalError) as err_cm:
+        task_runner.TaskDetails(incomplete)
+    err_msg = str(err_cm.exception)
+    self.assertNotIn("c2VjcmV0X3Rva2Vu", err_msg)
+    self.assertNotIn("rdb-secret-update-token", err_msg)
+    self.assertIn("<REDACTED>", err_msg)
+
+  def test_load_and_run_unlinks_in_file_and_keeps_non_bbagent_secret_bytes(
+    self,
+  ):
+    in_file = os.path.join(self.root_dir, "task_runner_in.json")
+    secret_bytes = "CgN0b2s="
+
+    def _run_command(
+      _remote,
+      _rbe_session,
+      _task_details,
+      _work_dir,
+      _cost_usd_hour,
+      _start,
+      _run_isolated_flags,
+      _bot_file,
+      ctx_file,
+    ):
+      # task_runner_in.json must already be removed before running the task.
+      self.assertFalse(os.path.exists(in_file))
+      with open(ctx_file, "r") as f:
+        ctx = json.load(f)
+        self.assertEqual(ctx["swarming"]["secret_bytes"], secret_bytes)
+      return {
+        "exit_code": 0,
+        "hard_timeout": False,
+        "io_timeout": False,
+        "internal_error": None,
+        "internal_error_reported": False,
+        "version": task_runner.OUT_VERSION,
+      }
+
+    self.mock(task_runner, "run_command", _run_command)
+    self.mock(bot_auth, "AuthSystem", FakeAuthSystem)
+    manifest = get_manifest(
+      command=["custom_tool", "--flag"],
+      secret_bytes=secret_bytes,
+    )
+    actual = load_and_run(
+      "http://localhost:1", self.root_dir, manifest, "/path/to/auth-params-file"
+    )
+    self.assertEqual(actual["exit_code"], 0)
+    self.assertIsNone(actual["internal_error"])
+    self.assertFalse(os.path.exists(in_file))
+
+  def test_load_and_run_bb_agent_ctx_closed_and_tolerates_enoent(self):
+    secret_bytes = "CgN0b2s="
+
+    def _run_command(
+      _remote,
+      _rbe_session,
+      task_details,
+      _work_dir,
+      _cost_usd_hour,
+      _start,
+      _run_isolated_flags,
+      _bot_file,
+      ctx_file,
+    ):
+      bb_ctx_path = task_details.command[2]
+      self.assertIsInstance(bb_ctx_path, str)
+      self.assertTrue(os.path.exists(bb_ctx_path))
+      with open(bb_ctx_path, "rb") as f:
+        bb_ctx = launcher_pb2.BuildbucketAgentContext()
+        json_format.Parse(f.read().decode("utf-8"), bb_ctx)
+        self.assertEqual(bb_ctx.secrets.build_token, "tok")
+      # Simulate bbagent unlinking the context file before exiting.
+      os.unlink(bb_ctx_path)
+      self.assertFalse(os.path.exists(bb_ctx_path))
+      with open(ctx_file, "r") as f:
+        ctx = json.load(f)
+        self.assertNotIn("secret_bytes", ctx["swarming"])
+      return {
+        "exit_code": 0,
+        "hard_timeout": False,
+        "io_timeout": False,
+        "internal_error": None,
+        "internal_error_reported": False,
+        "version": task_runner.OUT_VERSION,
+      }
+
+    self.mock(task_runner, "run_command", _run_command)
+    self.mock(bot_auth, "AuthSystem", FakeAuthSystem)
+    manifest = get_manifest(
+      command=["bbagent", "-context-file", "${BUILDBUCKET_AGENT_CONTEXT_FILE}"],
+      task_id="4b23423f1",
+      secret_bytes=secret_bytes,
+    )
+    with mock.patch.object(logging, "exception") as mock_log_exc:
+      actual = load_and_run(
+        "http://localhost:1",
+        self.root_dir,
+        manifest,
+        "/path/to/auth-params-file",
+      )
+    self.assertEqual(actual["exit_code"], 0)
+    self.assertIsNone(actual["internal_error"])
+    mock_log_exc.assert_not_called()
 
 
 if __name__ == "__main__":

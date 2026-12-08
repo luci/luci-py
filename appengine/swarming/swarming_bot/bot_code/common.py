@@ -44,3 +44,20 @@ def exec_python(args):
     logging.exception("failed to start: %s", e)
     # Swallow the exception.
     return 1
+
+
+def redact_manifest(data):
+  """Returns a copy of a task manifest dict with secrets redacted."""
+  if not isinstance(data, dict):
+    return data
+  redacted = dict(data)
+  if redacted.get("secret_bytes") is not None:
+    redacted["secret_bytes"] = "<REDACTED>"
+  resultdb = redacted.get("resultdb")
+  if isinstance(resultdb, dict):
+    cur_inv = resultdb.get("current_invocation")
+    if isinstance(cur_inv, dict) and cur_inv.get("update_token") is not None:
+      redacted["resultdb"] = dict(resultdb)
+      redacted["resultdb"]["current_invocation"] = dict(cur_inv)
+      redacted["resultdb"]["current_invocation"]["update_token"] = "<REDACTED>"
+  return redacted

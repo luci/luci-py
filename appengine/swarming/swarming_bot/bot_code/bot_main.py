@@ -1272,6 +1272,20 @@ def _backoff(cycle, exponent, max_val=300.0):
   return random.uniform(dur * 0.8, dur * 1.2)
 
 
+def _redact_poll_param(cmd, param):
+  """Returns a copy of a Swarming poll param with manifest secrets redacted."""
+  if cmd == "run" and isinstance(param, tuple) and param:
+    return (common.redact_manifest(param[0]),) + param[1:]
+  if isinstance(param, dict):
+    if isinstance(param.get("manifest"), dict):
+      redacted = dict(param)
+      redacted["manifest"] = common.redact_manifest(param["manifest"])
+      return redacted
+    if cmd == "run":
+      return common.redact_manifest(param)
+  return param
+
+
 class _BotLoopState:
   """The state of the main bot poll loop."""
 
@@ -2092,7 +2106,9 @@ class _BotLoopState:
       if self._rbe_hybrid_mode:
         logging.debug("Hybrid mode: poll Swarming, force:%s", force)
       cmd, param = self._bot.remote.poll(self._bot.attributes, force)
-      logging.debug("Swarming poll response:\n%s: %s", cmd, param)
+      logging.debug(
+        "Swarming poll response:\n%s: %s", cmd, _redact_poll_param(cmd, param)
+      )
       if cmd == "sleep":
         # Pure Swarming bot, no tasks.
         self._swarming_idle = True
