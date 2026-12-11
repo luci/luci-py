@@ -13,7 +13,7 @@ deps = {
     'packages': [
       {
         'package': 'infra/tools/luci/cas/${{platform}}',
-        'version': 'git_revision:fe6f5f040f17f96d00fca4ffb40c00e027c1b1bb',
+        'version': 'git_revision:6a9cc0317007ffa499bec88402829682f05e9aef',
       },
       {
         'package': 'infra/tools/luci/fakecas/${{platform}}',
