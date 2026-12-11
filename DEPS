@@ -25,7 +25,7 @@ deps = {
       },
       {
         'package': 'infra/tools/luci/swarming/${{platform}}',
-        'version': 'git_revision:89f3e10981423f454b91f8b548712489e089827d',
+        'version': 'git_revision:6a9cc0317007ffa499bec88402829682f05e9aef',
       }
     ],
     'dep_type': 'cipd',
