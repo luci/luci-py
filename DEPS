@@ -21,7 +21,7 @@ deps = {
       },
       {
         'package': 'infra/tools/luci/isolate/${{platform}}',
-        'version': 'git_revision:a7f59a38d64449f45d1d6de7ff9310f136badc0e',
+        'version': 'git_revision:6a9cc0317007ffa499bec88402829682f05e9aef',
       },
       {
         'package': 'infra/tools/luci/swarming/${{platform}}',
