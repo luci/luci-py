@@ -227,6 +227,60 @@ class FilePathTest(auto_stub.TestCase):
 
     file_path.rmtree(root)
 
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_free_inodes(self):
+    free = file_path.get_free_inodes(self.tempdir)
+    if free is not None:
+      self.assertGreater(free, 0)
+
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_free_inodes_fake(self):
+    class StatVFS:
+      f_files = 1000
+      f_favail = 42
+
+    self.mock(fs, "statvfs", lambda _path: StatVFS())
+    self.assertEqual(42, file_path.get_free_inodes(self.tempdir))
+
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_free_inodes_no_inode_limit(self):
+    class StatVFS:
+      f_files = 0
+      f_favail = 0
+
+    self.mock(fs, "statvfs", lambda _path: StatVFS())
+    self.assertIsNone(file_path.get_free_inodes(self.tempdir))
+
+  @unittest.skipIf(sys.platform != "win32", "windows only")
+  def test_get_free_inodes_win(self):
+    self.assertIsNone(file_path.get_free_inodes(self.tempdir))
+
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_total_inodes(self):
+    total = file_path.get_total_inodes(self.tempdir)
+    if total is not None:
+      self.assertGreater(total, 0)
+
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_total_inodes_fake(self):
+    class StatVFS:
+      f_files = 1000
+
+    self.mock(fs, "statvfs", lambda _path: StatVFS())
+    self.assertEqual(1000, file_path.get_total_inodes(self.tempdir))
+
+  @unittest.skipIf(sys.platform == "win32", "posix only")
+  def test_get_total_inodes_no_inode_limit(self):
+    class StatVFS:
+      f_files = 0
+
+    self.mock(fs, "statvfs", lambda _path: StatVFS())
+    self.assertIsNone(file_path.get_total_inodes(self.tempdir))
+
+  @unittest.skipIf(sys.platform != "win32", "windows only")
+  def test_get_total_inodes_win(self):
+    self.assertIsNone(file_path.get_total_inodes(self.tempdir))
+
   def test_rmtree_unicode(self):
     subdir = os.path.join(self.tempdir, "hi")
     fs.mkdir(subdir)

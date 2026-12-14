@@ -595,6 +595,30 @@ class TestBotMain(TestBotBase):
       actual = bot_main._min_free_disk(infos, settings)
       self.assertEqual(expected, actual)
 
+  def test_run_isolated_flags_min_free_inodes(self):
+    self.mock(os_utilities, "get_disk_size", lambda _: 1000)
+    self.mock(file_path, "get_total_inodes", lambda _: 1000000)
+    # 7% of the total inodes by default.
+    flags = bot_main._run_isolated_flags(self.bot)
+    i = flags.index("--min-free-inodes")
+    self.assertEqual("70000", flags[i + 1])
+
+  def test_run_isolated_flags_min_free_inodes_disabled(self):
+    self.mock(os_utilities, "get_disk_size", lambda _: 1000)
+    self.mock(file_path, "get_total_inodes", lambda _: 1000000)
+    settings = copy.deepcopy(bot_main.DEFAULT_SETTINGS)
+    settings["free_partition"]["bot"]["min_free_inodes_percent"] = 0.0
+    self.mock(bot_main, "_get_settings", lambda _: settings)
+    flags = bot_main._run_isolated_flags(self.bot)
+    self.assertNotIn("--min-free-inodes", flags)
+
+  def test_run_isolated_flags_min_free_inodes_no_inode_limit(self):
+    self.mock(os_utilities, "get_disk_size", lambda _: 1000)
+    # The file system doesn't report inodes.
+    self.mock(file_path, "get_total_inodes", lambda _: None)
+    flags = bot_main._run_isolated_flags(self.bot)
+    self.assertNotIn("--min-free-inodes", flags)
+
   def test_dict_deep_merge(self):
     a = {
       "a": {

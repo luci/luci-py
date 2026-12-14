@@ -126,6 +126,11 @@ DEFAULT_SETTINGS = {
       "max_percent": 15.0,
       "min_percent": 7.0,
       "wiggle": 250 * 1024 * 1024,
+      # Matches "min_percent" above, which sets the byte reserve on large
+      # disks. The task's own named caches are kept when trimming at task
+      # start, so this headroom must absorb all of the running task's
+      # inode growth.
+      "min_free_inodes_percent": 7.0,
     },
   },
   "caches": {
@@ -744,6 +749,16 @@ def _run_isolated_flags(botobj):
     "--named-cache-root",
     os.path.join(botobj.base_dir, "c"),
   ]
+
+  inodes_percent = float(partition.get("min_free_inodes_percent") or 0)
+  if inodes_percent > 0:
+    total_inodes = file_path.get_total_inodes(botobj.base_dir)
+    if total_inodes:
+      min_free_inodes = int(total_inodes * inodes_percent / 100)
+      logging.info(
+        "total_inodes %d, min_free_inodes %d", total_inodes, min_free_inodes
+      )
+      args += ["--min-free-inodes", str(min_free_inodes)]
 
   use_kvs = True
   # bot with small memory or inside docker causes out of memory.

@@ -1519,6 +1519,14 @@ def add_cas_cache_options(parser):
     help='Trim if disk free space becomes lower than this value, '
     'default=%default',
   )
+  group.add_option(
+    '--min-free-inodes',
+    type='int',
+    metavar='NNN',
+    default=0,
+    help='Trim if the number of free inodes becomes lower than this value. '
+    '0 disables this check, default=%default',
+  )
   parser.add_option_group(group)
 
 
@@ -1659,6 +1667,7 @@ def _clean_cmd(parser, options, caches, root):
     root,
     min_free_space=options.min_free_space,
     max_age_secs=MAX_AGE_SECS,
+    min_free_inodes=options.min_free_inodes,
   )
   logging.info("free space after trim: %d", file_path.get_free_space(root))
   for c in caches:
@@ -1721,7 +1730,11 @@ def main(args):
   def trim_caches_fn(stats):
     start = time.time()
     local_caching.trim_caches(
-      caches, root, min_free_space=min_free_space, max_age_secs=MAX_AGE_SECS
+      caches,
+      root,
+      min_free_space=min_free_space,
+      max_age_secs=MAX_AGE_SECS,
+      min_free_inodes=options.min_free_inodes,
     )
     duration = time.time() - start
     stats['duration'] = duration

@@ -890,8 +890,11 @@ class RunIsolatedTest(RunIsolatedTestBase):
     # smoke test.
     trimmed = []
 
-    def trim_caches(caches, root, min_free_space, max_age_secs):
+    def trim_caches(
+      caches, root, min_free_space, max_age_secs, min_free_inodes
+    ):
       trimmed.append(True)
+      self.assertEqual(1234, min_free_inodes)
       self.assertEqual(2, len(caches))
       self.assertTrue(root)
       # The name cache root is increased by the sum of the two hints and buffer.
@@ -909,6 +912,8 @@ class RunIsolatedTest(RunIsolatedTestBase):
       "--no-log",
       "--leak-temp-dir",
       "100",
+      "--min-free-inodes",
+      "1234",
       "--named-cache-root",
       nc,
       "--named-cache",
@@ -944,6 +949,7 @@ class RunIsolatedTest(RunIsolatedTestBase):
     self.mock(run_isolated, "_CAS_KVS_CACHE_THRESHOLD", 99)
 
     min_free_space = 1
+    min_free_inodes = 3
     max_cache_size = 2
 
     cmd = [
@@ -952,6 +958,8 @@ class RunIsolatedTest(RunIsolatedTestBase):
       # Shared options.
       "--min-free-space",
       str(min_free_space),
+      "--min-free-inodes",
+      str(min_free_inodes),
       "--max-cache-size",
       str(max_cache_size),
       # CAS cache option.
@@ -964,9 +972,15 @@ class RunIsolatedTest(RunIsolatedTestBase):
       kvs_dir,
     ]
 
-    def trim_caches_mock(caches, _root_dir, min_free_space, max_age_secs):
+    trimmed = []
+
+    def trim_caches_mock(
+      caches, _root_dir, min_free_space, max_age_secs, min_free_inodes
+    ):
+      trimmed.append(True)
       self.assertEqual(min_free_space, min_free_space)
       self.assertEqual(max_age_secs, run_isolated.MAX_AGE_SECS)
+      self.assertEqual(3, min_free_inodes)
 
       # CAS cache.
       cas_cache = caches[0]
@@ -996,6 +1010,7 @@ class RunIsolatedTest(RunIsolatedTestBase):
 
     ret = run_isolated.main(cmd)
     self.assertEqual(0, ret)
+    self.assertTrue(trimmed)
 
     with self.assertRaises(OSError):
       # kvs dir should be removed.

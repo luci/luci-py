@@ -23,6 +23,7 @@ from depot_tools import auto_stub
 import local_caching
 from utils import file_path
 from utils import fs
+from utils import logging_utils
 from utils import lru
 
 
@@ -65,9 +66,14 @@ class TestCase(auto_stub.TestCase):
     self._free_disk = 1000
     self.mock(file_path, "get_free_space", lambda _: self._free_disk)
 
+    # Free inodes mocking. None means there is no inode limit.
+    self._free_inodes = None
+    self.mock(file_path, "get_free_inodes", lambda _: self._free_inodes)
+
     # Named cache works with directories.
     def rmtree(p):
       self._free_disk += file_path.get_recursive_size(p)
+      self._release_inodes(1 + sum(len(d) + len(f) for _, d, f in fs.walk(p)))
       return old_rmtree(p)
 
     old_rmtree = self.mock(file_path, "rmtree", rmtree)
@@ -76,11 +82,16 @@ class TestCase(auto_stub.TestCase):
     def try_remove(p):
       try:
         self._free_disk += fs.stat(p).st_size
+        self._release_inodes(1)
       except OSError:
         pass
       return old_try_remove(p)
 
     old_try_remove = self.mock(file_path, "try_remove", try_remove)
+
+  def _release_inodes(self, count):
+    if self._free_inodes is not None:
+      self._free_inodes += count
 
   def tearDown(self):
     try:
@@ -949,6 +960,7 @@ class FnTest(TestCase):
     def remove_oldest(c):
       s = old_remove_oldest(c)
       self._free_disk += s
+      self._release_inodes(1)
       return s
 
     old_remove_oldest = self.mock(
@@ -1042,6 +1054,60 @@ class FnTest(TestCase):
     self._verify_named_cache(named_cache, short_names, range(8, 11))
     self._verify_isolated_cache(isolated_cache, range(8, 11))
 
+  def test_clean_caches_disk_inodes(self):
+    # Create an isolated cache and a named cache each with 10 items. Ensure
+    # that the oldest items are removed from both until enough inodes are
+    # free.
+    policies = _get_policies()
+    named_cache = local_caching.NamedCache(
+      tempfile.mkdtemp(dir=self.tempdir, prefix="nc"), policies
+    )
+    short_names = self._prepare_named_cache(named_cache)
+
+    isolated_cache = local_caching.DiskContentAddressedCache(
+      tempfile.mkdtemp(dir=self.tempdir, prefix="ic"), policies, trim=False
+    )
+    self._prepare_isolated_cache(isolated_cache)
+
+    # Request trimming. An isolated item uses 1 inode, its file. A named item
+    # uses 2 inodes, its directory and the file in it.
+    self._free_inodes = 95
+    trimmed = local_caching.trim_caches(
+      [isolated_cache, named_cache],
+      self.tempdir,
+      min_free_space=0,
+      max_age_secs=0,
+      min_free_inodes=100,
+    )
+    self.assertEqual([1, 1, 2, 2], trimmed)
+    self.assertEqual(101, self._free_inodes)
+
+    # Cache verification.
+    self._verify_named_cache(named_cache, short_names, range(3, 11))
+    self._verify_isolated_cache(isolated_cache, range(3, 11))
+
+  def test_clean_caches_inodes_still_low(self):
+    caches = self._get_5_caches()
+    logs = []
+    self.mock(
+      logging_utils, "user_logs", lambda msg, *args: logs.append(msg % args)
+    )
+    # Evicting every item doesn't free enough inodes.
+    self._free_inodes = 0
+    trimmed = local_caching.trim_caches(
+      caches,
+      self.tempdir,
+      min_free_space=0,
+      max_age_secs=0,
+      min_free_inodes=1000,
+    )
+    self.assertEqual(list(range(1, 101)), trimmed)
+    self.assertIn(
+      "free inodes 100 still below min_free_inodes 1000 after evicting all "
+      "evictable entries",
+      logs,
+    )
+
   def test_trim_named_cache_with_no_evictable_items(self):
     """Give a named cache where every entry is on the keep list. Trim must
     deal with this by trimming nothing."""
@@ -1085,6 +1151,32 @@ class FnTest(TestCase):
     )
     # sum(range(1, 15)) == 105, the first value after 100.
     self.assertEqual(list(range(1, 15)), trimmed)
+
+  def test_clean_caches_memory_inodes(self):
+    caches = self._get_5_caches()
+    # Only 10 inodes must be freed, there is no free disk space constraint.
+    self._free_inodes = 90
+    trimmed = local_caching.trim_caches(
+      caches,
+      self.tempdir,
+      min_free_space=0,
+      max_age_secs=0,
+      min_free_inodes=100,
+    )
+    self.assertEqual(list(range(1, 11)), trimmed)
+    self.assertEqual(100, self._free_inodes)
+
+  def test_clean_caches_memory_inodes_unlimited(self):
+    caches = self._get_5_caches()
+    # get_free_inodes() returns None so there's no inode constraint.
+    trimmed = local_caching.trim_caches(
+      caches,
+      self.tempdir,
+      min_free_space=0,
+      max_age_secs=0,
+      min_free_inodes=100,
+    )
+    self.assertEqual([], trimmed)
 
   def test_clean_caches_memory_time(self):
     # Test that cleaning is correctly distributed independent of the cache

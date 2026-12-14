@@ -629,6 +629,35 @@ def get_free_space(path):
   return f.f_bavail * f.f_frsize
 
 
+def get_free_inodes(path):
+  """Returns the number of free inodes, or None if there is no inode limit.
+
+  On POSIX platforms, this returns the free inodes as visible by the current
+  user. Returns None on Windows and on file systems that do not report inode
+  counts (e.g. btrfs), as these have no fixed inode limit.
+  """
+  if sys.platform == "win32":
+    return None
+  f = fs.statvfs(path)
+  if not f.f_files:
+    return None
+  return f.f_favail
+
+
+def get_total_inodes(path):
+  """Returns the total number of inodes, or None if there is no inode limit.
+
+  Returns None on Windows and on file systems that do not report inode counts
+  (e.g. btrfs), as these have no fixed inode limit.
+  """
+  if sys.platform == "win32":
+    return None
+  f = fs.statvfs(path)
+  if not f.f_files:
+    return None
+  return f.f_files
+
+
 ### Write file functions.
 
 

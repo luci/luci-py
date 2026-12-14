@@ -103,6 +103,17 @@ def get_settings(bot):
         # system level processes writing logs and such do not cause to
         # criss the self-quarantine line while the bot is idle.
         "wiggle": 250 * 1024 * 1024,
+        # Minimum percentage of the partition's total inodes to keep free
+        # when trimming the named and isolated caches. This is useful
+        # when caches contain many small files (e.g. a build tool output
+        # directory) and could exhaust inodes before disk space. 0
+        # disables the check. Ignored on file systems that do not have a
+        # fixed inode limit, and on Windows. The default matches
+        # 'min_percent' above, which sets the byte reserve on large disks.
+        # The task's own named caches are kept when trimming at task start,
+        # so this headroom must absorb all of the running task's inode
+        # growth.
+        "min_free_inodes_percent": 7.0,
       },
     },
     # Local caches settings.

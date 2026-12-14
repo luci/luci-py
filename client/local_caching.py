@@ -74,15 +74,16 @@ def is_valid_file(path, size):
   return True
 
 
-def trim_caches(caches, path, min_free_space, max_age_secs):
+def trim_caches(caches, path, min_free_space, max_age_secs, min_free_inodes=0):
   """Trims multiple caches.
 
   The goal here is to coherently trim all caches in a coherent LRU fashion,
   deleting older items independent of which container they belong to.
 
-  Two policies are enforced first:
+  Three policies are enforced first:
   - max_age_secs
   - min_free_space
+  - min_free_inodes
 
   Once that's done, then we enforce each cache's own policies.
 
@@ -91,14 +92,19 @@ def trim_caches(caches, path, min_free_space, max_age_secs):
   """
   min_ts = time.time() - max_age_secs if max_age_secs else 0
   free_disk = file_path.get_free_space(path) if min_free_space else 0
+  # None means that inodes are not limited or not checked.
+  free_inodes = file_path.get_free_inodes(path) if min_free_inodes else None
   logging_utils.user_logs(
-    "Trimming caches. min_ts: %d, free_disk: %d, min_free_space: %d",
+    "Trimming caches. min_ts: %d, free_disk: %d, min_free_space: %d, "
+    "free_inodes: %s, min_free_inodes: %d",
     min_ts,
     free_disk,
     min_free_space,
+    free_inodes,
+    min_free_inodes,
   )
   total = []
-  if min_ts or free_disk:
+  if min_ts or free_disk or free_inodes is not None:
     while True:
       oldest = [(c, c.oldest_evictable_ts()) for c in caches if len(c) > 0]
       # remove the None entries which may appear in oldest_evictable_ts
@@ -107,12 +113,30 @@ def trim_caches(caches, path, min_free_space, max_age_secs):
         break
       oldest.sort(key=lambda k: k[1])
       c, ts = oldest[0]
-      if ts >= min_ts and free_disk >= min_free_space:
+      if (
+        ts >= min_ts
+        and free_disk >= min_free_space
+        and (free_inodes is None or free_inodes >= min_free_inodes)
+      ):
         break
       total.append(c.remove_oldest_evictable_item())
       if min_free_space:
         free_disk = file_path.get_free_space(path)
-  logging.info("free_disk after removing oldest entries: %d", free_disk)
+      if free_inodes is not None:
+        free_inodes = file_path.get_free_inodes(path)
+  logging.info(
+    "free_disk after removing oldest entries: %d, free_inodes: %s",
+    free_disk,
+    free_inodes,
+  )
+  if free_inodes is not None and free_inodes < min_free_inodes:
+    # Files outside the evictable cache entries hold the inodes.
+    logging_utils.user_logs(
+      "free inodes %d still below min_free_inodes %d after evicting all "
+      "evictable entries",
+      free_inodes,
+      min_free_inodes,
+    )
   # Evaluate each cache's own policies.
   for c in caches:
     logging_utils.user_logs("trimming cache with dir %s", c.cache_dir)
