@@ -299,6 +299,8 @@ class TestOsUtilities(auto_stub.TestCase):
     if sys.platform == "win32":
       expected.add("integrity")
       expected.add("display_attached")
+      # Only set on Windows machines when a display is attached.
+      actual.discard("screen_scaling_percent")
     self.assertEqual(expected, actual)
 
   def test_override_id_via_env(self):
