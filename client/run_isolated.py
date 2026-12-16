@@ -107,9 +107,9 @@ ISOLATED_RUN_DIR = 'ir'
 ISOLATED_OUT_DIR = 'io'
 ISOLATED_TMP_DIR = 'it'
 _CAS_CLIENT_DIR = 'cc'
-# TODO(tikuta): take these parameter from luci-config?
+
 _CAS_PACKAGE = 'infra/tools/luci/cas/${platform}'
-_LUCI_GO_REVISION = 'git_revision:d290e92048ea30ad4f74232430604cbf7053557c'
+_LUCI_GO_REVISION = 'git_revision:d48462435fa0cea8df0312a620778d0398265d58'
 
 # Keep synced with task_request.py
 CACHE_NAME_RE = re.compile(r'^[a-z0-9_]{1,4096}$')
