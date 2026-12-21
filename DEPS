@@ -17,7 +17,7 @@ deps = {
       },
       {
         'package': 'infra/tools/luci/fakecas/${{platform}}',
-        'version': 'git_revision:8b5bb237a9fc21671b46947d5f8817c0fb9cf924',
+        'version': 'git_revision:ab9bf10b7d91596e4ac93d7ff3ae8d96ba6091a6',
       },
       {
         'package': 'infra/tools/luci/isolate/${{platform}}',
